@@ -18,6 +18,10 @@ OpenCode умеет автообнаруживать модели только �
 llama.cpp) модели нужно перечислять вручную. Плагин снимает эту ручную работу:
 
 - опрашивает `<baseURL>/v1/models` каждые 30 секунд;
+- **сам находит порт локального сервера**: сначала берёт `router_port` из
+  настроек LlamaVault (`%LOCALAPPDATA%\LlamaVault\settings.json`), затем
+  пробует известные порты (`9936`, `9931`, `9932`, `8080`, `1234`, `11434`) и
+  оставляет первый, который ответил на `/v1/models`;
 - публикует каждую найденную модель как алиас на активном провайдере
   (`opencode` по умолчанию), с model-level `baseURL` на локальный сервер и
   подменой имени модели в теле запроса;
@@ -27,6 +31,10 @@ llama.cpp) модели нужно перечислять вручную. Пла
   (`status.preset` → `ctx-size = …`);
 - задаёт `limit.output` равным контексту: локальные серверы не сообщают
   отдельный лимит генерации, а llama.cpp позволяет генерировать до `n_ctx`;
+- **публикует режимы мышления как варианты**: если `/v1/models` сообщает
+  `meta.reasoning_effort` (например `off/low/high/xhigh`), у модели появляются
+  варианты `<model>#off`, `<model>#low`, …; выбор — в `/models` или строкой
+  `opencode run --model "localai/<model>#high"`;
 - перечитывает список и вызывает `ctx.model.reload()` при изменении —
   переключение моделей в роутере подхватывается без перезапуска OpenCode;
 - задаёт `capabilities.input/output` из `architecture.input_modalities`;
@@ -43,7 +51,7 @@ llama.cpp) модели нужно перечислять вручную. Пла
 | Поле | Значение | Зачем |
 |---|---|---|
 | `modelID` | id базовой каталожной модели (по умолчанию `big-pickle`) | чтобы OpenCode материализовал алиас: у не-каталожного `modelID` модель отбрасывается |
-| `settings.baseURL` | `http://<сервер>/v1` | перенаправляет запросы этой модели на локальный сервер |
+| `settings.baseURL` | `http://<сервер>/v1` — у **каждой** модели | перенаправляет запросы этой модели на локальный сервер и перекрывает устаревший провайдерский `baseURL` из `opencode.json` |
 | `body.model` | реальный id модели на сервере | подменяет имя модели в теле запроса |
 | `limit` / `capabilities` | из ответа `/v1/models` | иначе унаследуются от базовой модели |
 | `cost` | `0/0` | чтобы `opencode.models-disabler` не отключил алиас |
@@ -105,8 +113,7 @@ install.bat
         "baseModel": "big-pickle",
         "prefix": "local-",
         "tools": false,
-        "refreshMs": 30000,
-        "baseURL": "http://127.0.0.1:9931"
+        "refreshMs": 30000
       }
     }
   ]
@@ -124,7 +131,7 @@ install.bat
 | `prefix` | `local-` | Префикс id алиасов; по нему же удаляются устаревшие. |
 | `tools` | `false` | Включать ли tool calling для обнаруженных моделей. |
 | `refreshMs` | `30000` | Период перечитывания `/v1/models`, мс. |
-| `baseURL` | `http://127.0.0.1:9931` | Адрес локального сервера. |
+| `baseURL` | не задан (авто) | Явный порт отключает автопоиск. Без него берётся `router_port` из настроек LlamaVault, затем пробуются `9936`, `9931`, `9932`, `8080`, `1234`, `11434`. |
 | `logFile` | `~/.config/opencode/localai-discovery.log` | Путь к лог-файлу. `false` — только stdout. |
 
 > При глобальной установке (каталог `plugins/`) параметры из `opencode.json`
@@ -138,6 +145,35 @@ install.bat
 | Переменная | Назначение |
 |---|---|
 | `LOCALAI_DEBUG` | Переопределяет путь к лог-файлу. |
+| `LOCALAI_BASE_URL` | Переопределяет адрес локального сервера и **отключает автопоиск порта**. |
+
+## Режимы мышления
+
+Если локальный сервер сообщает уровни reasoning effort в `GET /v1/models`
+(`meta.reasoning_effort`), плагин добавляет их к модели как варианты OpenCode.
+Например, для Qwen4 сервер отдаёт `off`, `low`, `high`, `xhigh` — в `/models`
+появляются `localai/Qwen4-…#off`, `…#low`, `…#high`, `…#xhigh`.
+
+Выбрать режим можно так:
+
+- в TUI: `/models` → модель → диалог `Select variant` (там же пункт `Default`);
+- в CLI: `opencode run --model "localai/Qwen4-35B-A3B-GSQ-RCO-GGUF#high" "…"`;
+- в агенте/команде: `"model": "localai/Qwen4-35B-A3B-GSQ-RCO-GGUF#low"`.
+
+Проверить, что варианты зарегистрированы:
+
+```powershell
+opencode api get /api/model |
+  ConvertFrom-Json |
+  ForEach-Object data |
+  Where-Object providerID -eq localai |
+  Select-Object id, variants
+```
+
+Если список пуст, сервер не отдаёт `reasoning_effort` в `/v1/models` —
+в этом случае плагину не из чего строить варианты. На llama.cpp уровень можно
+задать флагом `--reasoning-effort` (и `--reasoning on|off`), а на rustingstrata
+Qwen4 уровни приходят в `meta.reasoning_effort` автоматически.
 
 ## Проверка
 
@@ -148,8 +184,10 @@ opencode run --model "opencode/local-gemma4-26a4b-styletune-rp" "Reply with exac
 Должно вернуться `OK`, а в логе появиться строка вида:
 
 ```
+[localai-discovery] local server found at http://127.0.0.1:9931
 [localai-discovery] discovered 10 model(s) from http://127.0.0.1:9931/v1/models: ...
 [localai-discovery] transform replay: published 10 alias(es) on opencode
+[localai-discovery] watching http://127.0.0.1:9931 (auto port) every 30000 ms (models on "opencode")
 ```
 
 Список алиасов — `opencode models | Select-String 'opencode/local-'`.
@@ -157,7 +195,10 @@ opencode run --model "opencode/local-gemma4-26a4b-styletune-rp" "Reply with exac
 Если моделей нет, проверь по порядку:
 
 1. Лог `~/.config/opencode/localai-discovery.log` (по умолчанию пишется всегда).
-2. Сервер отвечает: `curl http://127.0.0.1:9931/v1/models`.
+   Если в нём `discovery failed at http://127.0.0.1:9936`, значит роутер слушает
+   другой порт — плагин перепробует список портов на следующем тике (30 с).
+2. Сервер отвечает: `curl http://127.0.0.1:9931/v1/models` (порт — из настроек
+   LlamaVault, `%LOCALAPPDATA%\LlamaVault\settings.json` → `router_port`).
 3. Хост-провайдер активен: `opencode api get /api/provider` содержит `opencode`.
 4. Сервис перезапущен после правки `opencode.json` (если задавал `options`).
 
